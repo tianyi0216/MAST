@@ -1,0 +1,141 @@
+# MAST — default configuration: BIRDeep (labeled boxes) + BirdSet XCM (unlabeled audio for pretraining),
+# with the paper's hyperparameters. Every launcher takes a config path and `--set a.b=value` overrides:
+#   bash process_data.sh [config] [steps]   # BIRDeep + BirdSet XCM + ESC-50 -> fbank HDF5, statistics, noise bank
+#   bash pretrain.sh     [config]           # masked audio pretraining
+#   bash train.sh        [config]           # detector on expert boxes
+#   bash self_train.sh   [config] [stage]   # pseudo-label -> Stage 1 -> Stage 2, `self_train.rounds` times
+#   bash eval.sh         [config] [ckpt]    # thresholds on in-domain val, metrics on test / OOD sets
+
+data:
+  labeled: data/processed/birdeep/labeled.hdf5     # in-domain chunks, attr split = train / val / test
+  stats: data/processed/stats_birdeep_xcm.json     # mean / std over the pretraining pool
+  noise_bank: data/processed/noise_bank            # <category>/*.npy fbank noise for background mixing
+
+prepare:
+  birdeep:
+    download: true                     # Hugging Face GrunCrow/BIRDeep_AudioAnnotations (audio + CSVs, ~2.3 GB)
+    raw_dir: data/raw/birdeep
+    out_dir: data/processed/birdeep    # labeled.hdf5, temporal_ood.hdf5, site_ood.hdf5, unlabeled/
+    site_ood: [AM4, AM15]              # held-out sites (low shrubland, marshland)
+    temporal_ood:                      # held-out recording dates at the temporal-OOD sites AM4 / AM8
+      - [AM4, "2023-05-31"]
+      - [AM8, "2023-03-04"]
+    ignore_labels: ["No bird", "No audio"]
+    min_event_duration: 0.1            # seconds, after clipping an event to a chunk
+    val_test_fraction: 0.3             # 70 / 15 / 15 chunk-level split
+    seed: 3407
+  birdset:
+    name: XCM                          # Hugging Face DBD-research-group/BirdSet, branch `data`
+    num_shards: 10                     # of 182 (~0.5 GB audio each); 182 = full XCM as in the paper
+    raw_dir: data/raw/birdset
+    out_dir: data/processed/birdset_xcm
+  noise_bank:
+    raw_dir: data/raw/esc50            # ESC-50 (CC BY-NC 3.0), ~0.6 GB
+    categories: [rain, thunderstorm, wind, water_drops, pouring_water, airplane, helicopter, train, engine,
+                 chainsaw, siren, car_horn]
+    samples_per_category: 10
+
+pretrain:                              # masked audio pretraining (paper Table "pretraining hyperparameters")
+  sources: [data/processed/birdeep/unlabeled, data/processed/birdset_xcm]
+  init_checkpoint: checkpoints/audiomae_vitb_as2m_pretrained.pth   # AudioMAE ViT-B AudioSet-2M release
+  checkpoint_for_detector: runs/birdeep/pretrain/checkpoints/best.pth
+  model: mae_vit_base_patch16
+  epochs: 400
+  batch_size: 64
+  blr: 5.0e-5                          # used as the peak learning rate (no batch-size scaling)
+  min_lr: 5.0e-7
+  warmup_epochs: 20
+  weight_decay: 0.05
+  mask_ratio: 0.75                     # listed for completeness; 2-D masking uses mask_t_prob / mask_f_prob
+  mask_t_prob: 0.6
+  mask_f_prob: 0.3
+  clip_grad: 1.0
+  accum_iter: 1
+  use_amp: true
+  train_ratio: 0.8                     # fraction of each shard used for training
+  shard_size: 100                      # HDF5 files loaded per shard
+  epochs_per_shard: 1
+  num_workers: 8
+  save_every: 20
+  seed: 0
+
+detector:                              # paper Table "detector fine-tuning hyperparameters"
+  adapter: upsampling                  # upsampling | anisotropic | conv
+  neck: fpn                            # fpn | none
+  fpn_use_p2: true                     # FPN P2-P5
+  use_atss: true                       # ATSS assignment of positive locations
+  loss_weights: {cls: 1.0, box: 1.0, iou: 1.0}   # L_det = focal + L1 on box corners + GIoU (weights not given in the paper)
+  freeze_encoder: true                 # encoder frozen at the start; `unfreeze` then trains its top blocks
+  unfreeze: {enabled: true, warmup_epochs: 20, blocks_per_stage: 4, interval: 30, max_blocks: 4}   # top k = 4 blocks
+  epochs: 200
+  batch_size: 64
+  base_learning_rate: 3.0e-4
+  backbone_lr_mult: 0.1                # learning rate of the unfrozen encoder blocks
+  head_lr_mult: 1.0
+  weight_decay: 1.0e-3
+  gradient_clip: 1.0
+  ema: {enabled: true, decay: 0.9995}  # updated every step, saved as final_model_ema.pt
+  augmentation: {enabled: true, prob: 0.9}   # random subset of up to 3 box-consistent ops, incl. Mixup / CutMix
+  num_workers: 4                       # data-loading workers (augmentation runs on CPU)
+  contrastive: {enabled: true, weight: 0.5, temperature: 0.1, feature_dim: 256, projection_dim: 128, num_negatives: 32}
+  confidence_threshold: 0.01           # validation during training
+  nms_threshold: 0.4
+  eval_frequency: 5
+  ood_monitor: {}                      # optional, logged only: {site_ood: {path: data/processed/birdeep/site_ood.hdf5}}
+  seed: 0
+
+self_train:                            # paper Table "staged self-training hyperparameters"
+  rounds: 2
+  unlabeled: [data/processed/birdeep/unlabeled]
+  pseudo: {confidence_threshold: 0.10, nms_threshold: 0.5, top_k: 50, batch_size: 16,
+           min_time_frames: 10, min_freq_bins: 2}   # validity check: at least 0.1 s and 2 mel bins
+  shard_size: 4                        # pseudo-labeled files per shard (Stage 1)
+  epochs_per_shard: 2
+  labeled_split: train                 # Stage 2 data: training split of data.labeled
+  eval_frequency: 5
+  eval_confidence_threshold: 0.05
+  eval_nms_threshold: 0.3
+  selection_metric: "mAP@[.50:.95]"    # checkpoint selection on the in-domain validation split
+  ood_monitor: {}
+  stage1:
+    epochs: 80
+    batch_size: 64
+    learning_rate: 1.0e-4
+    weight_decay: 1.0e-3
+    gradient_clip: 1.0
+    num_workers: 1
+    backbone_lr_mult: 0.1              # whole-encoder rate when unfreezing is disabled
+    adapter_lr_mult: 1.0
+    head_lr_mult: 1.0
+    confidence_weighting: true
+    augmentation_prob: 0.9
+    ema_decay: 0.9995
+    unfreezing: {enabled: true, warmup_epochs: 20, interval: 10, blocks_per_stage: 3, unfrozen_backbone_lr_mult: 0.005}  # top 3/6/9/12 blocks at epochs 20/30/40/50
+    contrastive: {enabled: true, weight: 0.3, temperature: 0.1, feature_dim: 256, projection_dim: 128, num_negatives: 32}
+  stage2:
+    epochs: 40
+    batch_size: 64
+    learning_rate: 5.0e-5
+    weight_decay: 1.0e-3
+    gradient_clip: 1.0
+    num_workers: 1
+    backbone_lr_mult: 0.02             # whole-encoder rate when unfreezing is disabled
+    adapter_lr_mult: 1.0
+    head_lr_mult: 1.0
+    confidence_weighting: false
+    augmentation_prob: 0.8
+    ema_decay: 0.9995
+    unfreezing: {enabled: true, warmup_epochs: 3, interval: 6, blocks_per_stage: 6, unfrozen_backbone_lr_mult: 0.05}  # top 6/12 blocks at epochs 3/9
+    contrastive: {enabled: true, weight: 0.2, temperature: 0.1, feature_dim: 256, projection_dim: 128, num_negatives: 32}
+
+eval:
+  conf_grid: [0.01, 0.02, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5]
+  nms_grid: [0.3, 0.4, 0.5]
+  tune_metric: f1_score                # chosen on the in-domain validation split
+  report:
+    test: {path: data/processed/birdeep/labeled.hdf5, split: test}
+    temporal_ood: {path: data/processed/birdeep/temporal_ood.hdf5}
+    site_ood: {path: data/processed/birdeep/site_ood.hdf5}
+
+output:
+  work_dir: runs/birdeep               # pretrain/, detector/, self_train/round_<r>/{pseudo,stage1,stage2}

@@ -1,0 +1,20 @@
+# MAST dependencies. Install with: pip install -r requirements.txt
+torch>=2.0
+torchaudio>=2.0          # Kaldi fbank and resampling
+torchvision>=0.15        # NMS
+timm>=0.9                # ViT blocks of the vendored AudioMAE encoder
+numpy>=1.24
+scipy
+scikit-learn             # train / val / test split
+h5py
+soundfile
+librosa                  # fallback audio decoding
+opencv-python-headless   # time-warp augmentation
+pyyaml
+tqdm
+tensorboard
+
+# Data download
+huggingface_hub          # BIRDeep and BirdSet
+pandas
+pyarrow                  # BirdSet metadata (parquet)

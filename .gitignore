@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.DS_Store
+*.egg-info
+
+# data, checkpoints and runs are downloaded or generated
+data/raw/
+data/processed/
+checkpoints/*.pth
+checkpoints/*.pt
+runs/
